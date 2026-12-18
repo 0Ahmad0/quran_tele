@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-db = DBManager()
+db: DBManager
 scheduler = AsyncIOScheduler(timezone=CHECK_TIMEZONE)
 health_runner: web.AppRunner | None = None
 
@@ -1797,6 +1797,9 @@ async def admin_send_dua_button(message: types.Message):
 
 @dp.message(Command("download_db"), F.from_user.id == ADMIN_ID)
 async def download_db_command(message: types.Message):
+    if db.uses_turso:
+        await message.answer("قاعدة البيانات الحالية Turso وليست SQLite. استخدم /export_json لتصدير المستخدمين، أو خذ نسخة كاملة من Turso.")
+        return
     db_path = Path.home() / "QuranBotData" / "quran_bot.db"
     if not db_path.exists():
         await message.answer("⚠️ ملف قاعدة البيانات غير موجود.")
@@ -2102,7 +2105,12 @@ async def set_bot_commands() -> None:
 
 
 async def main() -> None:
+    global db, health_runner
+    db_manager = None
     try:
+        db_manager = DBManager()
+        db = db_manager
+        logger.info("Active subscribers in configured database: %s", db.count_active_users())
         try:
             bot_info = await bot.get_me()
             logger.info("Authorized as @%s", bot_info.username)
@@ -2112,7 +2120,6 @@ async def main() -> None:
                 "@BotFather, update your .env BOT_TOKEN, then run python main.py again."
             ) from exc
 
-        global health_runner
         health_runner = await start_health_server()
 
         await set_bot_commands()
@@ -2131,7 +2138,11 @@ async def main() -> None:
         if health_runner:
             await health_runner.cleanup()
         await close_shared_session()
-        await bot.session.close()
+        try:
+            if db_manager is not None:
+                db_manager.close()
+        finally:
+            await bot.session.close()
 
 
 if __name__ == "__main__":

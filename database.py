@@ -21,19 +21,42 @@ class DBManager:
         self.db_token = os.getenv("DATABASE_AUTH_TOKEN")
         self._turso_client = None
 
-        if self.db_url and self.db_token:
+        # SQLite is an explicit local-development mode, never a cloud fallback.
+        if bool(self.db_url) != bool(self.db_token):
+            raise RuntimeError("Both DATABASE_URL and DATABASE_AUTH_TOKEN must be configured")
+        if not self.db_url and (os.getenv("RENDER") == "true" or os.getenv("RENDER_SERVICE_ID")):
+            raise RuntimeError("Turso configuration is required on Render")
+
+        if self.db_url:
             try:
-                from libsql_client import create_client
-                self._turso_client = create_client(self.db_url, auth_token=self.db_token)
-                logger.info("Connected to Turso database")
-            except Exception as e:
-                logger.warning("Failed to connect to Turso: %s. Using SQLite.", e)
-
-        if not self._turso_client:
+                from libsql_client import create_client_sync
+                # Existing database methods are synchronous. The SDK manages its
+                # own event loop in a separate thread.
+                self._turso_client = create_client_sync(
+                    self.db_url, auth_token=self.db_token
+                )
+                self._execute("SELECT 1")
+                self.create_tables_sync()
+            except Exception as exc:
+                self.close()
+                logger.error("Turso initialization failed (%s, code=%s); refusing SQLite fallback",
+                             type(exc).__name__, getattr(exc, "code", "unknown"))
+                raise RuntimeError("Turso initialization failed; check database configuration and logs") from None
+            logger.info("Connected to Turso database")
+        else:
             self.create_tables_sync()
+            logger.info("Using local SQLite database")
 
-    def _is_turso(self) -> bool:
+    @property
+    def uses_turso(self) -> bool:
         return self._turso_client is not None
+
+    def close(self) -> None:
+        if self._turso_client is not None:
+            try:
+                self._turso_client.close()
+            finally:
+                self._turso_client = None
 
     def _execute_sync(self, query: str, params=()) -> list[dict]:
         with sqlite3.connect(self.db_path) as conn:
@@ -43,24 +66,16 @@ class DBManager:
             conn.commit()
             return rows
 
-    async def _execute_async(self, query: str, params=()) -> list[dict]:
-        result_set = await self._turso_client.execute(query, params)
-        return [dict(zip(result_set.columns, row.values)) for row in result_set.rows]
-
     def _execute(self, query: str, params=()) -> list[dict]:
-        if self._is_turso():
-            loop = asyncio.get_event_loop()
-            return loop.run_until_complete(self._execute_async(query, params))
+        if self.db_url:
+            if self._turso_client is None:
+                raise RuntimeError("Turso client is not available")
+            result_set = self._turso_client.execute(query, params)
+            return [row.asdict() for row in result_set.rows]
         return self._execute_sync(query, params)
 
-    async def _execute_awaitable(self, query: str, params=()) -> list[dict]:
-        if self._is_turso():
-            return await self._execute_async(query, params)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._execute_sync, query, params)
-
     def create_tables_sync(self) -> None:
-        self._execute_sync(
+        self._execute(
             """CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
                 username TEXT,
@@ -79,7 +94,7 @@ class DBManager:
                 khatma_unread INTEGER NOT NULL DEFAULT 0
             )"""
         )
-        self._execute_sync(
+        self._execute(
             """CREATE TABLE IF NOT EXISTS group_members (
                 group_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -87,6 +102,7 @@ class DBManager:
                 PRIMARY KEY (group_id, user_id)
             )"""
         )
+        columns = {row['name'] for row in self._execute('PRAGMA table_info(users)')}
         for col, definition in [
             ("completed_khatmas", "INTEGER NOT NULL DEFAULT 0"),
             ("language", "TEXT NOT NULL DEFAULT 'ar'"),
@@ -97,56 +113,11 @@ class DBManager:
             ("send_images", "INTEGER NOT NULL DEFAULT 1"),
             ("khatma_unread", "INTEGER NOT NULL DEFAULT 0"),
         ]:
-            try:
-                self._execute_sync(f"ALTER TABLE users ADD COLUMN {col} {definition}")
-            except Exception:
-                pass
+            if col not in columns:
+                self._execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
 
     async def create_tables(self) -> None:
-        if self._is_turso():
-            await self._execute_awaitable(
-                """CREATE TABLE IF NOT EXISTS users (
-                    user_id INTEGER PRIMARY KEY,
-                    username TEXT,
-                    daily_goal INTEGER NOT NULL DEFAULT 1,
-                    current_page INTEGER NOT NULL DEFAULT 1,
-                    send_time TEXT NOT NULL DEFAULT '08:00',
-                    is_active INTEGER NOT NULL DEFAULT 1,
-                    last_sent_date TEXT,
-                    completed_khatmas INTEGER NOT NULL DEFAULT 0,
-                    language TEXT NOT NULL DEFAULT 'ar',
-                    khatma_read_count INTEGER NOT NULL DEFAULT 0,
-                    is_setup INTEGER NOT NULL DEFAULT 0,
-                    khatma_number INTEGER NOT NULL DEFAULT 0,
-                    chat_type TEXT NOT NULL DEFAULT 'private',
-                    send_images INTEGER NOT NULL DEFAULT 1,
-                    khatma_unread INTEGER NOT NULL DEFAULT 0
-                )"""
-            )
-            await self._execute_awaitable(
-                """CREATE TABLE IF NOT EXISTS group_members (
-                    group_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    username TEXT,
-                    PRIMARY KEY (group_id, user_id)
-                )"""
-            )
-            for col, definition in [
-                ("completed_khatmas", "INTEGER NOT NULL DEFAULT 0"),
-                ("language", "TEXT NOT NULL DEFAULT 'ar'"),
-                ("khatma_read_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("is_setup", "INTEGER NOT NULL DEFAULT 0"),
-                ("khatma_number", "INTEGER NOT NULL DEFAULT 0"),
-                ("chat_type", "TEXT NOT NULL DEFAULT 'private'"),
-                ("send_images", "INTEGER NOT NULL DEFAULT 1"),
-                ("khatma_unread", "INTEGER NOT NULL DEFAULT 0"),
-            ]:
-                try:
-                    await self._execute_awaitable(f"ALTER TABLE users ADD COLUMN {col} {definition}")
-                except Exception:
-                    pass
-        else:
-            self.create_tables_sync()
+        await asyncio.to_thread(self.create_tables_sync)
 
     def add_user(self, user_id: int, username: Optional[str], chat_type: str = "private") -> None:
         self._execute(
